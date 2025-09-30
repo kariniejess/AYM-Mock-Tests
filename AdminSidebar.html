@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    body { font-family: Arial, sans-serif; padding: 10px; }
+    h2 { margin: 0 0 10px; }
+    .row { display:flex; gap:6px; margin-bottom:8px; }
+    input, select, button { font-size: 13px; padding:6px 8px; }
+    table { border-collapse: collapse; width:100%; margin-top:8px; }
+    th, td { padding:6px 8px; border-bottom:1px solid #eee; font-size:12px; }
+    th { text-align: left; background:#fafafa; position:sticky; top:0; }
+    .muted{ color:#666; font-size:12px; }
+    .btn { background:#2f6fed; color:#fff; border:none; border-radius:6px; padding:6px 10px; cursor:pointer; }
+    .btn:disabled { opacity:.6; cursor:default; }
+  </style>
+</head>
+<body>
+  <h2>AYM Admin</h2>
+  <div class="row">
+    <input id="email" placeholder="Filter by email" style="flex:1" autocomplete="email">
+    <input id="examId" placeholder="Filter by examId (e.g., EX001)" style="width:180px">
+    <select id="limit">
+      <option>50</option><option selected>100</option><option>200</option><option>500</option>
+    </select>
+    <button class="btn" onclick="load()">Search</button>
+  </div>
+  <div class="muted">Newest first. Click “Open” to view result PDF (if available).</div>
+  <table id="tbl">
+    <thead>
+      <tr>
+        <th>When</th><th>Exam</th><th>Name</th><th>Email</th><th>Class/Paper</th>
+        <th>Status</th><th>Score</th><th>PDF</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <script>
+    function fmt(v){ return v==null ? "" : String(v); }
+    function load(){
+      const btns = document.getElementsByClassName("btn");
+      for (const b of btns) b.disabled = true;
+      const opts = {
+        email: document.getElementById('email').value.trim(),
+        examId: document.getElementById('examId').value.trim(),
+        limit: Number(document.getElementById('limit').value)
+      };
+      google.script.run.withSuccessHandler(draw).withFailureHandler(err=>{
+        alert('Load failed: ' + (err && err.message ? err.message : err));
+      }).AYM_listAttempts_(opts);
+    }
+    function draw(rows){
+      const tb = document.querySelector('#tbl tbody');
+      tb.innerHTML = '';
+      for (const r of rows){
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${fmt(r.startTime)}</td>
+          <td>${fmt(r.examId)}</td>
+          <td>${fmt(r.name)}</td>
+          <td>${fmt(r.email)}</td>
+          <td>${fmt(r.classLevel)} / ${fmt(r.paper)}</td>
+          <td>${fmt(r.status)}</td>
+          <td style="font-weight:600">${fmt(r.score)}</td>
+          <td>${r.resultUrl ? `<a href="${r.resultUrl}" target="_blank">Open</a>` : ''}</td>`;
+        tb.appendChild(tr);
+      }
+      const btns = document.getElementsByClassName("btn");
+      for (const b of btns) b.disabled = false;
+    }
+    // auto-load recent
+    load();
+  </script>
+</body>
+</html>

@@ -1,0 +1,744 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta charset="utf-8" />
+  <style>
+    body { font-family: Arial, sans-serif; margin: 20px; background:#fff; color:#000; }
+    .hidden { display: none; }
+    .question-box { margin: 24px auto; padding: 20px; border-radius: 12px; border: 1px solid #ddd; max-width: 760px; }
+    .progress-bar { height: 8px; background: #eee; border-radius: 4px; margin: 16px 0; overflow: hidden; }
+    .progress-fill { height: 100%; width: 0%; background: #4285f4; transition: width 0.25s ease; }
+
+    .btn { padding: 10px 16px; border: none; border-radius: 6px; background: #4285f4; color: #fff; cursor: pointer; }
+    .btn:hover { background:#2b66c5; }
+    .warn { color: #c00; font-weight: 600; margin-top: 10px; }
+
+    /* Keep question area height stable so buttons don't jump */
+    #question-container { min-height: 320px; }
+
+    /* Sticky nav at the bottom of the exam pane */
+    #navBar {
+      position: sticky; bottom: 0; background: #fff; padding: 12px 0;
+      display: flex; gap: 8px; align-items: center; justify-content: center;
+      border-top: 1px solid #eee;
+    }
+
+    /* Keep nav button widths consistent */
+    #backBtn, #reviewBtn, #nextBtn, #submitBtn { min-width: 120px; }
+
+    #navInfo { margin: 0 8px; font-size: 0.9rem; color: #555; }
+    
+    /* Results Card Buttons */
+    .question-box .btn { min-width: 120px; }
+    .hidden{display:none !important;}
+  </style>
+</head>
+<body>
+  <h1>AYM Mock Tests</h1>
+  <!-- somewhere visible in your header -->
+  <div id="timer" style="position:fixed; top:10px; right:16px; background:#111; color:#fff; padding:6px 10px; border-radius:10px; font-weight:600; letter-spacing:.5px;">
+    --:--
+  </div>
+
+  <!-- Start / Student Info -->
+  <div id="student-form">
+    <h3>Student Details</h3>
+    <label>Name: <input id="name" type="text"></label><br><br>
+    <label>Phone: <input id="phone" type="text"></label><br><br>
+    <label>Email: <input id="email" type="email"></label><br><br>
+    <label>Class Level: <input id="classLevel" type="text"></label><br><br>
+    <label>Paper: <input id="paper" type="text"></label><br><br>
+    <button id="startBtn" class="btn" onclick="startExam()">Start Exam</button>
+  </div>
+
+  <!-- Exam -->
+  <div id="exam" class="hidden">
+    <h3 id="exam-title"></h3>
+    <div id="timer" style="font-weight:600; margin-bottom:8px;">Time: --:--</div>
+    <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+    <div id="question-container" class="question-box"></div>
+    <div id="warning" class="warn"></div>
+
+    <!-- Stable navigation bar -->
+    <div id="navBar">
+      <button id="backBtn" class="btn" onclick="prevQuestion()">Back</button>
+      <button id="reviewBtn" class="btn" onclick="showReview()">Review</button>
+      <span id="navInfo"></span>
+      <button id="nextBtn" class="btn" onclick="nextQuestion()">Next</button>
+      <button id="submitBtn" class="btn hidden" onclick="submitExam()">Submit</button>
+    </div>
+  </div>
+
+  <!-- Results -->
+  <div id="results" class="hidden"></div>
+
+  <!-- Review (pre-submit summary) -->
+  <div id="review" class="hidden"></div>
+
+  <script>
+    // --- Globals ---
+    let answers = {};
+    let examId = "EX001";
+    let attemptId = null;
+    let questions = [];
+    let index = 0;
+    let heartbeatTimer = null;
+    let firstWarningGiven = false;
+    let deadlineMs = null;
+    let timerHandle = null;
+    let countdownTimer = null;
+    let hardSubmitted = false;
+    let currentIndex = 0;
+
+    function formatMMSS(msLeft){
+      if (!msLeft || msLeft < 0) msLeft = 0;
+      const s = Math.floor(msLeft/1000);
+      const mm = String(Math.floor(s/60)).padStart(2,'0');
+      const ss = String(s%60).padStart(2,'0');
+      return `${mm}:${ss}`;
+    }
+
+    // Small helper to flip screens
+   function AYM_showExamUI() {
+      const form = document.getElementById("student-form");
+      const ex   = document.getElementById("exam");
+      if (form) form.classList.add("hidden");
+      if (ex)   ex.classList.remove("hidden");
+    }
+
+    // after AYM_showExamUI();
+    AYM_showExamUI();
+    showQuestion();           // <— add this line
+    setupKeyboardNav && setupKeyboardNav();
+
+
+
+    function startCountdown(deadlineMs){
+      clearInterval(countdownTimer);
+      const timerEl = document.getElementById("timer");
+      function tick(){
+        const now = Date.now();
+        const left = deadlineMs - now;
+        timerEl.textContent = formatMMSS(left);
+
+        // visual urgency
+        if (left <= 60000) timerEl.style.background = "#b91c1c";        // red < 60s
+        else if (left <= 5*60000) timerEl.style.background = "#ca8a04"; // amber < 5m
+        else timerEl.style.background = "#111";
+
+        // warn once at 60s
+        if (left <= 60000 && !tick.warned) {
+          tick.warned = true;
+          // toast-style notice
+          console.log("⚠️ 1 minute remaining");
+        }
+        if (left <= 0 && !hardSubmitted) {
+          hardSubmitted = true;
+          clearInterval(countdownTimer);
+          submitExam(); // auto-submit
+        }
+      }
+      tick.warned = false;
+      tick();
+      countdownTimer = setInterval(tick, 500);
+    }
+
+    // --- Start Exam ---
+    function startExam() {
+      const btn = document.getElementById("startBtn"); // make sure your Start button has id="startBtn"
+      if (btn) { btn.disabled = true; btn.textContent = "Starting…"; }
+
+      // Collect student fields
+      const student = {
+        name: document.getElementById("name").value,
+        phone: document.getElementById("phone").value,
+        email: document.getElementById("email").value,
+        classLevel: document.getElementById("classLevel").value,
+        paper: document.getElementById("paper").value
+      };
+
+      // Defensive check: examId must exist
+      if (typeof examId === "undefined" || !examId) {
+        alert("Exam configuration missing (examId). Please reload.");
+        if (btn) { btn.disabled = false; btn.textContent = "Start Exam"; }
+        return;
+      }
+
+      // Try fullscreen (non-blocking)
+      try { if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen(); } catch(_){}
+
+      google.script.run
+        .withSuccessHandler(function(startRes) {
+          // Handle throttle (blocked)
+          if (startRes && startRes.blocked) {
+            alert(startRes.reason || "You have reached today’s limit for this exam.");
+            if (btn) { btn.disabled = false; btn.textContent = "Start Exam"; }
+            return;
+          }
+
+          // Guard: missing payload
+          if (!startRes || !startRes.attemptId) {
+            alert("Could not start attempt. Please try again.");
+            if (btn) { btn.disabled = false; btn.textContent = "Start Exam"; }
+            return;
+          }
+
+          // Success: set globals and kick off timer + load exam
+          attemptId = startRes.attemptId;
+          hardSubmitted = false;
+
+          if (startRes.deadline) startCountdown(startRes.deadline);
+          loadExam(student.email);
+
+          // Heartbeats
+          heartbeatTimer = setInterval(function(){
+            google.script.run.logEvent(attemptId, "heartbeat", { ts: Date.now() });
+          }, 20000);
+        })
+        .withFailureHandler(function(err) {
+          alert("Start failed: " + (err && err.message ? err.message : err));
+          console.error(err);
+          if (btn) { btn.disabled = false; btn.textContent = "Start Exam"; }
+        })
+        .startAttempt(examId, student);
+    }
+
+    // --- Load Exam ---
+    // SAFE loader: fetches exam, prepares state, shows UI, and calls your renderer
+    function loadExam(studentEmail) {
+      // Defensive: must have a valid examId
+      if (!examId) {
+        alert("Missing examId. Please reload the page.");
+        return;
+      }
+
+      google.script.run
+        .withSuccessHandler(function (res) {
+          try {
+            if (!res || (!res.questions && !res.exam)) {
+              throw new Error("Empty exam payload.");
+            }
+
+            // Normalize questions from various shapes
+            questions = Array.isArray(res.questions)
+              ? res.questions
+              : (res.exam && Array.isArray(res.exam.questions) ? res.exam.questions : []);
+
+            if (!questions.length) {
+              throw new Error("No questions found for this exam.");
+            }
+
+            currentIndex = 0;
+            answers = {}; // fresh attempt cache
+
+            // Make sure the exam screen is visible
+            AYM_showExamUI();
+
+            // If you already have a renderer, use it. Otherwise fallback.
+            if (typeof initExam === "function") {
+              initExam(res);            // your existing initializer
+            } else if (typeof renderExam === "function") {
+              renderExam(res);          // your existing renderer
+            } else {
+              // --- Minimal fallback renderer (MCQ / multi / short only) ---
+              const box = document.getElementById("question-container");
+              function renderOne(i) {
+                const q = questions[i];
+                if (!q) return;
+                const opts = (() => {
+                  try { return JSON.parse(q.optionsJSON || "[]"); } catch(_) { return []; }
+                })();
+
+                let html = `<div class="card"><div class="qprompt">${q.prompt || ""}</div>`;
+                if (q.type === "mcq") {
+                  html += opts.map((opt, idx) =>
+                    `<label style="display:block;margin:6px 0;">
+                      <input type="radio" name="opt" value="${idx}">
+                      ${opt}
+                    </label>`).join("");
+                } else if (q.type === "multi_mcq") {
+                  html += opts.map((opt, idx) =>
+                    `<label style="display:block;margin:6px 0;">
+                      <input type="checkbox" value="${idx}">
+                      ${opt}
+                    </label>`).join("");
+                } else {
+                  html += `<input id="shortAns" class="input" placeholder="Type your answer">`;
+                }
+                html += `</div>`;
+                box.innerHTML = html;
+              }
+              // basic nav render
+              renderOne(currentIndex);
+            }
+          } catch (e) {
+            console.error(e);
+            alert("Could not load the exam: " + e.message);
+          }
+        })
+        .withFailureHandler(function (err) {
+          console.error(err);
+          alert("Failed to load exam: " + (err && err.message ? err.message : err));
+        })
+        .getExam(examId, studentEmail);
+    }
+
+    // --- Render One Question ---
+    function showQuestion() {
+      const q = questions[index];
+      if (!q) return;
+
+      const container = document.getElementById("question-container");
+      let html = `<b>Q${index+1}:</b> ${q.prompt || ""}<br><br>`;
+
+      // Normalize options from optionsJSON
+      let opts = [];
+      try { opts = JSON.parse(q.optionsJSON || "[]"); } catch (_) { opts = []; }
+
+      if (q.type === "mcq") {
+        opts.forEach(opt => {
+          const checked = answers[q.qId] === opt ? 'checked' : '';
+          html += `<label><input type="radio" name="q_${q.qId}" value="${opt}" ${checked}> ${opt}</label><br>`;
+        });
+
+      } else if (q.type === "multi_mcq") {
+        const prev = Array.isArray(answers[q.qId]) ? answers[q.qId] : [];
+        opts.forEach(opt => {
+          const checked = prev.includes(opt) ? 'checked' : '';
+          html += `<label><input type="checkbox" name="q_${q.qId}" value="${opt}" ${checked}> ${opt}</label><br>`;
+        });
+
+      } else if (q.type === "short_ans") {
+        const prev = (answers[q.qId] || "");
+        html += `<input type="text" id="q_${q.qId}" style="width:100%" value="${escapeHtml(prev)}">`;
+
+      } else if (q.type === "matching" || q.type === "dragdrop") {
+        let expectObj = {};
+        try { expectObj = JSON.parse(q.answerJSON || "{}") || {}; } catch(_){}
+        const keys = Object.keys(expectObj);
+        const allValues = Object.values(expectObj);
+        const prev = (answers[q.qId] && typeof answers[q.qId] === 'object') ? answers[q.qId] : {};
+        keys.forEach(k => {
+          const selVal = prev[k] || "";
+          html += `${escapeHtml(k)}: <select name="q_${q.qId}_${k}">
+            <option value="">--select--</option>
+            ${allValues.map(v => `<option value="${escapeHtml(String(v))}" ${selVal===String(v)?"selected":""}>${escapeHtml(String(v))}</option>`).join('')}
+          </select><br><br>`;
+        });
+
+      } else if (q.type === "pbq") {
+        const prev = (answers[q.qId] || "");
+        html += `<textarea id="q_${q.qId}" style="width:100%; height:120px;">${escapeHtml(prev)}</textarea>`;
+      }
+
+      container.innerHTML = html;
+
+      // Progress + nav state
+      const pct = ((index+1)/Math.max(questions.length,1))*100;
+      document.getElementById("progressFill").style.width = pct + "%";
+      document.getElementById('navInfo').textContent = `Question ${index + 1} of ${questions.length}`;
+      document.getElementById("backBtn").disabled  = (index === 0);
+      document.getElementById("nextBtn").classList.toggle("hidden", index >= questions.length - 1);
+      document.getElementById("submitBtn").classList.toggle("hidden", index < questions.length - 1);
+
+      // Auto-advance hooks (sensible types only)
+      try {
+        if (q.type === 'mcq') {
+          const radios = document.querySelectorAll(`input[type="radio"][name="q_${q.qId}"]`);
+          radios.forEach(r => r.addEventListener('change', () => {
+            setTimeout(() => { recordAnswer(); nextQuestion(); }, 120);
+          }));
+        }
+        if (q.type === 'short_ans') {
+          const input = document.getElementById(`q_${q.qId}`);
+          if (input) {
+            input.addEventListener('keydown', (e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                recordAnswer();
+                nextQuestion();
+              }
+            });
+          }
+        }
+      } catch (_) {}
+    }
+
+    // --- Capture current answer ---
+    function recordAnswer() {
+      const q = questions[index];
+      if (!q) return;
+
+      if (q.type === "mcq") {
+        const sel = document.querySelector(`input[name="q_${q.qId}"]:checked`);
+        answers[q.qId] = sel ? sel.value : "";
+
+      } else if (q.type === "multi_mcq") {
+        const sels = document.querySelectorAll(`input[name="q_${q.qId}"]:checked`);
+        answers[q.qId] = Array.from(sels).map(x => x.value);
+
+      } else if (q.type === "short_ans") {
+        const inp = document.getElementById(`q_${q.qId}`);
+        answers[q.qId] = inp ? inp.value : "";
+
+      } else if (q.type === "matching" || q.type === "dragdrop") {
+        let expectObj = {};
+        try { expectObj = JSON.parse(q.answerJSON || "{}") || {}; } catch(_){}
+        const out = {};
+        Object.keys(expectObj).forEach(k => {
+          const sel = document.querySelector(`select[name="q_${q.qId}_${k}"]`);
+          out[k] = sel ? sel.value : "";
+        });
+        answers[q.qId] = out;
+
+      } else if (q.type === "pbq") {
+        const txt = document.getElementById(`q_${q.qId}`);
+        answers[q.qId] = txt ? txt.value : "";
+      }
+    }
+
+    // --- Nav actions ---
+    function nextQuestion() {
+      recordAnswer();
+      if (index < questions.length - 1) {
+        index++;
+        showQuestion();
+      }
+    }
+    function prevQuestion() {
+      recordAnswer();
+      if (index > 0) {
+        index--;
+        showQuestion();
+      }
+    }
+
+    // --- Submit ---
+    function submitExam() {
+      try { recordAnswer(); } catch (e) {
+        console.error("recordAnswer failed:", e);
+        alert("Could not capture your last answer. Please try Submit again.");
+        return;
+      }
+
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      if (countdownTimer) clearInterval(countdownTimer);
+      if (hardSubmitted) return; // guard against double calls
+      hardSubmitted = true;
+      const submitBtn = document.getElementById("submitBtn");
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "Submitting..."; }
+
+      if (!attemptId) {
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "Submit"; }
+        alert("Attempt not initialized. Please reload and start the exam again.");
+        return;
+      }
+
+      google.script.run
+        .withSuccessHandler(function(res) {
+          document.getElementById("exam").classList.add("hidden");
+          document.getElementById("results").classList.remove("hidden");
+          showResults(res);
+        })
+        .withFailureHandler(function(err) {
+          console.error("submitAttempt failed:", err);
+          if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "Submit"; }
+          alert("Submit failed: " + (err && err.message ? err.message : err));
+        })
+        .submitAttempt(attemptId, JSON.stringify(answers));
+        stopTimer();
+    }
+
+    // Keep last summary for PDF generation (avoids inline JSON in onclick)
+    let lastSummary = null;
+
+    // --- Summary-only results (with actions or Generate PDF fallback) ---
+    function showResults(result) {
+      // cache summary safely
+      lastSummary = {
+        correct: Number(result.correct || 0),
+        incorrect: Number(result.incorrect || 0),
+        total: Number(result.total || 0),
+        percent: Number(result.percent || 0)
+      };
+
+      const hasPdf = !!result.resultUrl;
+      const pdfBtn = hasPdf
+        ? `<a class="btn" href="${result.resultUrl}" target="_blank" rel="noopener">Open PDF</a>`
+        : `<button class="btn" id="genPdfBtn" onclick="generatePdfNow()">Generate PDF</button>`;
+
+      const copyBtn = hasPdf
+        ? `<button class="btn" onclick="copyResultLink('${result.resultUrl}')">Copy link</button>`
+        : ``;
+
+      const container = document.getElementById("results");
+      container.innerHTML = `
+        <div class="question-box">
+          <h2>Exam Completed 🎉</h2>
+          <p>You answered <b>${lastSummary.correct}</b> out of <b>${lastSummary.total}</b> correctly.</p>
+          <p>✅ Correct: ${lastSummary.correct}</p>
+          <p>❌ Incorrect: ${lastSummary.incorrect}</p>
+          <p><b>Score: ${lastSummary.percent}%</b></p>
+
+          <div id="results-actions" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:16px;">
+            ${pdfBtn}
+            ${copyBtn}
+            <button class="btn" onclick="retakeSameExam()">Retake</button>
+            <button class="btn" onclick="goHome()">Back to start</button>
+          </div>
+
+          <p style="margin-top:10px; color:#666; font-size:12px;">
+            Tip: You can exit fullscreen now, or continue with another attempt.
+          </p>
+        </div>
+      `;
+
+      // Reset any "Submitting..." state
+      const submitBtn = document.getElementById("submitBtn");
+      if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "Submit"; }
+    }
+
+    // On-demand PDF generation (calls backend and then updates buttons)
+    function generatePdfNow() {
+      const btn = document.getElementById("genPdfBtn");
+      if (btn) { btn.disabled = true; btn.textContent = "Generating…"; }
+
+      const summary = lastSummary || { correct:0, incorrect:0, total:0, percent:0 };
+
+      google.script.run
+        .withSuccessHandler(function(url) {
+          const bar = document.getElementById("results-actions");
+          if (bar) {
+            bar.innerHTML = `
+              <a class="btn" href="${url}" target="_blank" rel="noopener">Open PDF</a>
+              <button class="btn" onclick="copyResultLink('${url}')">Copy link</button>
+              <button class="btn" onclick="retakeSameExam()">Retake</button>
+              <button class="btn" onclick="goHome()">Back to start</button>
+            `;
+          }
+        })
+        .withFailureHandler(function(err) {
+          if (btn) { btn.disabled = false; btn.textContent = "Generate PDF"; }
+          alert("Could not generate PDF: " + (err && err.message ? err.message : err));
+          console.error(err);
+        })
+        .generatePdfForAttempt(attemptId, summary);
+    }
+
+
+
+    // Copy link, Retake, and Back to start
+    function copyResultLink(url) {
+      if (!navigator.clipboard) {
+        alert("Copy not supported on this browser.");
+        return;
+      }
+      navigator.clipboard.writeText(url).then(
+        () => alert("Result link copied."),
+        () => alert("Could not copy link.")
+      );
+    }
+
+    function exitFullscreenIfAny() {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(()=>{});
+      }
+    }
+
+    // Reset UI to start page, keep form values as they are
+    function goHome() {
+      exitFullscreenIfAny();
+
+      // Hide results & exam, show start form
+      document.getElementById("results").innerHTML = "";
+      document.getElementById("results").classList.add("hidden");
+      document.getElementById("exam").classList.add("hidden");
+      document.getElementById("student-form").classList.remove("hidden");
+
+      // Re-enable the Start button
+      const startBtn = document.getElementById("startBtn");
+      if (startBtn) { startBtn.disabled = false; startBtn.textContent = "Start Exam"; }
+
+      // Clear attempt state (keep student fields so they can immediately retake)
+      attemptId = null;
+      questions = [];
+      index = 0;
+      answers = {};
+    }
+
+    // Immediately start another attempt using the same form values
+    function retakeSameExam() {
+      // Make sure we're out of results view
+      document.getElementById("results").classList.add("hidden");
+      document.getElementById("student-form").classList.remove("hidden");
+
+      // If you want new attempts to also go fullscreen, request again
+      if (document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(()=>{});
+      }
+
+      // Directly call startExam() (uses current form inputs)
+      startExam();
+    }
+
+
+    // --- Review (pre-submit summary, no answers revealed) ---
+    function showReview() {
+      try { recordAnswer(); } catch(e){}
+
+      const rev = document.getElementById('review');
+      const ex  = document.getElementById('exam');
+      const items = questions.map((q, i) => {
+        const present = Object.prototype.hasOwnProperty.call(answers, q.qId);
+        const val = answers[q.qId];
+        const has = present && val !== undefined && val !== null &&
+                    (Array.isArray(val) ? val.length>0 : String(val).trim().length>0);
+        const status = has ? 'Answered' : 'Missing';
+        return `
+          <div class="question-box" style="margin-bottom:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <div><b>Q${i+1}.</b> ${q.prompt}</div>
+              <div>
+                <span style="font-size:0.85rem;color:${has ? '#0a4' : '#c00'}">${status}</span>
+                <button class="btn" style="margin-left:8px;" onclick="goToQuestion(${i})">Go</button>
+              </div>
+            </div>
+          </div>`;
+      }).join('');
+
+      rev.innerHTML = `
+        <div>
+          <h3>Review your answers</h3>
+          <p>You can jump to any question to update your response. When ready, Submit.</p>
+          ${items}
+          <div style="display:flex;gap:8px;margin-top:12px;justify-content:center;">
+            <button class="btn" onclick="backToExam()">Back to Exam</button>
+            <button class="btn" onclick="submitExam()">Submit</button>
+          </div>
+        </div>
+      `;
+
+      ex.classList.add('hidden');
+      rev.classList.remove('hidden');
+    }
+    function backToExam() {
+      document.getElementById('review').classList.add('hidden');
+      document.getElementById('exam').classList.remove('hidden');
+      showQuestion();
+    }
+    function goToQuestion(i) {
+      if (typeof i === 'number' && i >= 0 && i < questions.length) {
+        index = i;
+        backToExam();
+      }
+    }
+
+    // --- Keyboard arrows ---
+    function setupKeyboardNav() {
+      if (window.__aymKeysBound) return;
+      window.__aymKeysBound = true;
+      window.addEventListener('keydown', (e) => {
+        const tag = (e.target && e.target.tagName || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.key === 'ArrowRight') nextQuestion();
+        else if (e.key === 'ArrowLeft') prevQuestion();
+      });
+    }
+
+    // --- Proctoring: warnings, anti-copy, fullscreen/tab leave ---
+    function showCheatingWarning(reason) {
+      if (!firstWarningGiven) {
+        const warning = document.getElementById("warning");
+        warning.innerHTML = `⚠️ ${reason}.<br>
+          Next time this happens, your exam will be submitted.<br>
+          <button class="btn" onclick="continueExam()">Stay in Exam</button>`;
+        google.script.run.logEvent(attemptId, "warning", { reason, ts: Date.now() });
+        firstWarningGiven = true;
+      } else {
+        document.getElementById("warning").textContent =
+          `⚠️ ${reason}. You have been reported. Submitting exam...`;
+        google.script.run.logEvent(attemptId, "cheat", { reason, ts: Date.now() });
+        setTimeout(() => submitExam(), 3000);
+      }
+    }
+    function continueExam() {
+      document.getElementById("warning").textContent = "";
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen();
+      }
+    }
+    document.addEventListener("visibilitychange", function(){
+      if (document.hidden) { showCheatingWarning("You switched tabs/apps"); }
+    });
+    document.addEventListener("fullscreenchange", function(){
+      if (!document.fullscreenElement) { showCheatingWarning("You exited fullscreen"); }
+    });
+    document.addEventListener("contextmenu", e => e.preventDefault());
+    document.addEventListener("copy", e => e.preventDefault());
+    document.addEventListener("cut", e => e.preventDefault());
+    document.addEventListener("paste", e => e.preventDefault());
+    document.addEventListener("keydown", e => {
+      if ((e.ctrlKey || e.metaKey) && ["c","x","v","s","p","a"].includes(e.key.toLowerCase())) {
+        e.preventDefault();
+      }
+    });
+
+    // Timer
+    function startTimer() {
+      stopTimer();
+      tickTimer(); // draw immediately
+      timerHandle = setInterval(tickTimer, 1000);
+    }
+
+    function stopTimer() {
+      if (timerHandle) clearInterval(timerHandle);
+      timerHandle = null;
+    }
+
+    function tickTimer() {
+      if (!deadlineMs) return;
+      const now = Date.now();
+      let remain = Math.max(0, Math.floor((deadlineMs - now) / 1000));
+      const mm = String(Math.floor(remain / 60)).padStart(2, '0');
+      const ss = String(remain % 60).padStart(2, '0');
+
+      const el = document.getElementById("timer");
+      if (el) el.textContent = `Time: ${mm}:${ss}`;
+
+      // 60-sec warning (once)
+      if (remain === 60) {
+        const w = document.getElementById("warning");
+        if (w) w.textContent = "⏳ 1 minute remaining. Please review and submit.";
+      }
+     document.getElementById("reviewBtn")?.setAttribute("disabled", "true");
+        submitExam();
+      }
+    }
+      if (remain <= 0) {
+        stopTimer();
+        // lock UI and auto-submit
+        document.getElementById("nextBtn")?.setAttribute("disabled", "true");
+        document.getElementById("backBtn")?.setAttribute("disabled", "true");
+   
+
+    // --- Helpers ---
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+   // Expose functions globally for onclick="" to find them
+    window.startExam = startExam;
+    window.nextQuestion = nextQuestion;
+    window.prevQuestion = prevQuestion;
+    window.submitExam   = submitExam;
+    window.showReview   = showReview;
+    window.backToExam   = backToExam;
+    window.goToQuestion = goToQuestion;
+    window.copyResultLink   = copyResultLink;
+    window.generatePdfNow   = generatePdfNow;   // <-- needed for the button
+    window.retakeSameExam   = retakeSameExam;
+    window.goHome           = goHome;
+  </script>
+</body>
+</html>
